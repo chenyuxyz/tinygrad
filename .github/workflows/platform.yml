@@ -120,6 +120,7 @@ jobs:
           - 'CPU:LLVM'
           - 'CPU:LVP'
           - 'WEBGPU'
+          - 'METAL:AGX'
 
     name: MacOS (DEV=${{ matrix.dev }})
     runs-on: macos-26
@@ -136,11 +137,14 @@ jobs:
         webgpu: ${{ matrix.dev == 'WEBGPU' }}
     - name: Set env
       run: printf "DEV=${{ matrix.dev }}${{ matrix.dev == 'CPU:CLANG' && '\nCPU_COUNT=2' || '' }}" >> $GITHUB_ENV
+    # AGX emits code for the M4 Max. the GPU of this runner is older, so this shows the code and then the error
     - name: Check Device.DEFAULT and print some source
+      continue-on-error: ${{ matrix.dev == 'METAL:AGX' }}
       run: |
         python -c "from tinygrad import Device; from tinygrad.helpers import Target; assert Device.DEFAULT == Target.parse('${{ matrix.dev }}').device"
         DEBUG=4 python test/test_tiny.py TestTiny.test_plus
     - name: Run test_tiny and device tests
+      continue-on-error: ${{ matrix.dev == 'METAL:AGX' }}
       run: python -m pytest -n=auto test/test_tiny.py test/device/$(python -c 'from tinygrad import Device; print(Device.DEFAULT.lower())') --durations=20
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
