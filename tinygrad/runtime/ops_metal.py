@@ -1,12 +1,14 @@
 from __future__ import annotations
 import subprocess, pathlib, struct, ctypes, tempfile, functools, platform, weakref, threading, array, sys
-from tinygrad.helpers import to_mv, round_up, cache_dir, unwrap, prod, dedup, to_tuple
+from tinygrad.helpers import to_mv, round_up, cache_dir, unwrap, prod, dedup, to_tuple, diskcache
 import tinygrad.runtime.support.objc as objc
 from tinygrad.device import Device, Buffer, BufferStorage, BufferSpec, Allocator, Compiled, MMIOInterface, host_of
 from tinygrad.renderer import Compiler, CompileError, TinyELF
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.renderer.cstyle import MetalRenderer
+from tinygrad.renderer.agx import AGXRenderer
 from tinygrad.runtime.autogen import metal
+from tinygrad.runtime.support import agx
 from tinygrad.runtime.support.c import DLL
 from tinygrad.codegen.hcq2 import patch, layout_args, to_name, get_call_kernel_args
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
@@ -77,6 +79,29 @@ class MetalCompiler(Compiler):
       for line in unwrap(proc.stdout): print(line, end="")
       ret = proc.wait()
       if ret: print("Disassembler Error: Make sure you have https://github.com/dougallj/applegpu cloned to tinygrad/extra/disassemblers/applegpu")
+
+def _descriptor(device:metal.MTLDevice, lib:bytes, name:str) -> metal.MTLComputePipelineDescriptor:
+  library = checked(device.newLibraryWithData_error, objc.dispatch_data_create(lib, len(lib), None, None))
+  descriptor = metal.MTLComputePipelineDescriptor.new()
+  descriptor.setComputeFunction(library.newFunctionWithName(to_ns_str(name)))
+  descriptor.setSupportIndirectCommandBuffers(True)
+  return descriptor
+
+def _archive(device:metal.MTLDevice, path:str|None=None) -> metal.MTLBinaryArchive:
+  desc = objc.msg("new", metal.MTLBinaryArchiveDescriptor, retain=True, clsmeth=True)(metal.MTLBinaryArchiveDescriptor)
+  if path is not None: objc.msg("setUrl:", None)(desc, metal.NSURL.fileURLWithPath(to_ns_str(path)))
+  return checked(device.newBinaryArchiveWithDescriptor_error, desc)
+
+@functools.cache
+@diskcache
+def _agx_archive(src:str, version:str) -> bytes:
+  device = metal.MTLCreateSystemDefaultDevice()
+  archive = _archive(device)
+  descriptor = _descriptor(device, MetalCompiler().compile(src), agx.NAME)
+  checked(objc.msg("addComputePipelineFunctionsWithDescriptor:error:", ctypes.c_bool), archive, descriptor)
+  with tempfile.NamedTemporaryFile() as f:
+    checked(objc.msg("serializeToURL:error:", ctypes.c_bool), archive, metal.NSURL.fileURLWithPath(to_ns_str(f.name)))
+    return pathlib.Path(f.name).read_bytes()
 
 # *****************
 # queue
@@ -194,7 +219,7 @@ Compiled.pm_lower["CPU"] += PatternMatcher([
   (UPat(Ops.PARAM, name="p").f(Ops.AFTER, allow_any_len=True, name="t").index(UPat.const(0)).load(), poll_event)])
 
 class MetalDevice(Compiled):
-  renderers = [MetalRenderer]
+  renderers = [MetalRenderer, AGXRenderer]
   opened:weakref.WeakSet[MetalDevice] = weakref.WeakSet()
 
   def __init__(self, device:str=""):
@@ -242,11 +267,16 @@ class MetalDevice(Compiled):
 
   @functools.cache
   def pipeline(self, lib:bytes, name:str) -> metal.MTLComputePipelineState:
-    library = checked(self.sysdevice.newLibraryWithData_error, objc.dispatch_data_create(lib, len(lib), None, None))
-    descriptor = metal.MTLComputePipelineDescriptor.new()
-    descriptor.setComputeFunction(library.newFunctionWithName(to_ns_str(name)))
-    descriptor.setSupportIndirectCommandBuffers(True)
-    return checked(self.sysdevice.newComputePipelineStateWithDescriptor_options_reflection_error, descriptor, metal.MTLPipelineOptionNone, None)
+    if native:=not lib.startswith(b"MTLB"): lib, name = agx.pack(_agx_archive(agx.SRC, platform.version()), lib), agx.NAME
+    descriptor = _descriptor(self.sysdevice, lib, name)
+    if native:
+      with tempfile.NamedTemporaryFile() as f:
+        f.write(lib)
+        f.flush()
+        archive = _archive(self.sysdevice, f.name)
+      objc.msg("setBinaryArchives:", None)(descriptor, objc.msg("arrayWithObject:")(objc.lib.objc_getClass(b"NSArray"), archive))
+    options = metal.MTLPipelineOptionFailOnBinaryArchiveMiss if native else metal.MTLPipelineOptionNone
+    return checked(self.sysdevice.newComputePipelineStateWithDescriptor_options_reflection_error, descriptor, options, None)
 
   def new_icb(self, buf:Buffer, cmds:tuple[UOp, ...]) -> UOp|None: # the icb handles are the tail of the buffer: [icb, commands, pipelines]
     if buf.device != self.device: return None

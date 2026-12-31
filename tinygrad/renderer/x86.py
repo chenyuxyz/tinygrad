@@ -5,7 +5,7 @@ from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop import FastEnum, auto, Ops, GroupOp
 from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
 from tinygrad.renderer import Renderer
-from tinygrad.helpers import unwrap, Target, capstone_flatdump
+from tinygrad.helpers import unwrap, Target, capstone_flatdump, round_up
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
@@ -21,18 +21,22 @@ def vdef(u:UOp) -> UOp|None:
   if not (operands:=regs(u)): return None
   return operands[0].src[1] if operands[0].op is Ops.AFTER else operands[0] if operands[0].addrspace is AddrSpace.REG else None
 
-def rdef(u:UOp) -> UOp: return unwrap(p if (p:=vdef(u)) in physical_regs else None)
+# a physical register has a nonnegative slot, a virtual one a negative slot
+def rdef(u:UOp) -> UOp: return unwrap(p if (p:=vdef(u)) is not None and p.arg.slot >= 0 else None)
 
 def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
   operands = regs(u)
   return {p.src[1] if p.op is Ops.AFTER else p:(p.src[0].src if p.op is Ops.AFTER else (p,))
-          for p in operands if p.op is Ops.AFTER or p in physical_regs}
+          for p in operands if p.op in (Ops.AFTER, Ops.BUFFER)}
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
     self.ren, self.stack_size, self.vregs = ren, 0, itertools.count(min([0]+[p.arg.slot for u in uops for p in register_choices(u)])-1, -1)
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
-  def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
+  def assign_spill_slot(self, r:UOp) -> int:
+    offset = round_up(self.stack_size, r.nbytes())
+    self.stack_size = offset + r.nbytes()
+    return offset
 
 class ISARenderer(Renderer):
   pre_isel_matcher: PatternMatcher
@@ -199,7 +203,7 @@ pre_isel_matcher = PatternMatcher([
 # register slot domain: <0=virtual, 0-15=GPR, 16-31=XMM
 GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in range(16))
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = GPR[:8]
-XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i+len(GPR), AddrSpace.REG) for i in range(16))
+XMM = tuple(UOp.placeholder((2,), dtypes.uint64, i+len(GPR), AddrSpace.REG) for i in range(16))
 physical_regs = frozenset(GPR+XMM)
 # gprs you can write to
 WGPR = tuple(r for r in GPR if r is not RSP)
@@ -210,7 +214,7 @@ CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 # ***** X86 instruction selection *****
 def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp: return UOp.stack(*choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
 # a register buffer is its own virtual register, identified by a negative buffer slot
-def regbuf_reg(x:UOp) -> UOp: return x if x in physical_regs else vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
+def regbuf_reg(x:UOp) -> UOp: return x if x.arg.slot >= 0 else vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
 def is_imm(x:UOp) -> bool: return x.op is Ops.CAST and x.src[0].op is Ops.CONST and x.dtype not in dtypes.floats
@@ -462,12 +466,6 @@ class X86LinearContext(LinearContext):
       before.insert(0, RSP.ins(X86Ops.SUBi, UOp.cconst(self.stack_size, dtypes.i32), regs=(RSP,)))
       after.append(RSP.ins(X86Ops.ADDi, UOp.cconst(self.stack_size, dtypes.i32), regs=(RSP,)))
     return before + uops[:-1] + after + [uops[-1]]
-
-  def assign_spill_slot(self, r:UOp) -> int:
-    sz = 16 if r in XMM else 8
-    offset = self.stack_size + (sz - self.stack_size % sz) %sz
-    self.stack_size = offset + sz
-    return offset
 
 # the element size of loads and stores is already captured by fold_address before stack buffers become 64-bit pointers
 def alloc_buffer(ctx:X86LinearContext, x:UOp):

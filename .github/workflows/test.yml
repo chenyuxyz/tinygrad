@@ -116,6 +116,15 @@ jobs:
         deps: testing_unit
     - name: Run runtime tests
       run: SKIP_SLOW_TEST=1 DEV=PYTHON python3 -m pytest -n=auto test/runtime/test_dtype.py test/runtime/test_dtype_alu.py test/runtime/test_ops.py test/runtime/test_uops.py test/runtime/test_renderer_failures.py::TestRendererFailures test/device/python --durations=20
+    - name: Run tests on emulated AGX
+      # CHECK_OOB=0 because z3 doesn't finish on four pooling and interpolation tests
+      env:
+        CHECK_OOB: 0
+        DEV: PYTHON:AGX
+      run: |
+        DEBUG=4 python3 -m pytest -s -p test.device.metal.emu test/test_tiny.py::TestTiny::test_plus
+        python3 -m pytest -n=auto -p test.device.metal.emu test/test_tiny.py test/runtime/test_dtype.py test/runtime/test_dtype_alu.py \
+          test/runtime/test_ops.py test/device/metal/test_agx.py --durations=20
     - name: Test IMAGE support
       run: IMAGE=1 DEV=PYTHON python3 test/runtime/test_ops.py TestOps.test_gemm TestOps.test_simple_conv2d
     - name: Test emulated tensor cores
